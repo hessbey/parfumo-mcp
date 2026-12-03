@@ -691,13 +691,85 @@ async fn public_checks(r: &mut Runner, c: &ParfumoClient) {
     })
     .await;
     r.check(A, "member reviews", "member_texts_page", c.member_texts_page(&nick, TextKind::Review, 1), |l| any(l.items.len(), "reviews")).await;
-    match profile.as_ref().and_then(|p| p.collections.iter().find(|l| l.count.unwrap_or(0) > 0)) {
-        Some(list) => {
-            r.check(A, "member collection", "member_collection", c.member_collection(&nick, &list.id), |(_, items)| some(items.len(), "perfumes"))
-                .await;
+
+    // A collection: that of the first member who shows a list with perfumes. Many members
+    // show none, the author of the latest article among them on some days: the other
+    // members met in this run are asked, a few at most, before the check is given up.
+    let first = profile.as_ref().map(|p| first_list(&p.collections));
+    let others: Vec<String> = blogs
+        .iter()
+        .flat_map(|l| l.items.iter().map(|b| b.author.clone()))
+        .chain(offers.iter().flat_map(|l| l.items.iter().map(|i| i.author.clone())))
+        .collect();
+    let found = match first {
+        Some(Some(list)) => Some((nick.clone(), list, 0)),
+        _ => {
+            let candidates = other_members(&nick, others);
+            let probe = |member: String| async move { c.member_profile(&member, false).await.map(|p| first_list(&p.collections)) };
+            match member_with_a_list(candidates, probe).await {
+                Ok(found) => found,
+                Err(e) => {
+                    // A captcha or a rate limit met while looking: the run stops, as anywhere else.
+                    r.judge::<()>(A, "member collection", "member_profile", Err(e), |_| Ok(String::new()), Instant::now());
+                    return;
+                }
+            }
         }
-        None => r.skip(A, "member collection", "member_collection", "this member shows no list with perfumes"),
+    };
+    match found {
+        Some((member, list, asked)) => {
+            r.check(A, "member collection", "member_collection", c.member_collection(&member, &list), |(_, items)| {
+                let found = some(items.len(), "perfumes")?;
+                Ok(if asked == 0 { found } else { format!("{found}, of the member found after {asked} other profiles were read") })
+            })
+            .await;
+        }
+        None => r.skip(
+            A,
+            "member collection",
+            "member_collection",
+            &format!(
+                "none of the {} members read shows a list with perfumes; if this comes back every day, the lists of a profile page may no longer be \
+                 read",
+                MEMBERS_ASKED + 1
+            ),
+        ),
     }
+}
+
+/// How many other members are asked for a list with perfumes, at most: one request each.
+const MEMBERS_ASKED: usize = 5;
+
+/// The first list of a member that holds perfumes, if any.
+fn first_list(lists: &[parfumo_client::MemberList]) -> Option<String> {
+    lists.iter().find(|l| l.count.unwrap_or(0) > 0).map(|l| l.id.clone())
+}
+
+/// The members to ask, in the order met: each once, not `first`, none without a name, and
+/// no more than [`MEMBERS_ASKED`].
+fn other_members(first: &str, met: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::from([first.trim().to_lowercase()]);
+    met.into_iter().filter(|m| !m.trim().is_empty() && seen.insert(m.trim().to_lowercase())).take(MEMBERS_ASKED).collect()
+}
+
+/// Asks `candidates` in turn for a list with perfumes (`probe`), and returns the first
+/// member who shows one, the list, and how many profiles were read to find it. A profile
+/// that cannot be read is passed over; a captcha or a rate limit ends the search, and is
+/// returned.
+async fn member_with_a_list<F, Fut>(candidates: Vec<String>, probe: F) -> Result<Option<(String, String, usize)>, ClientError>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Option<String>, ClientError>>,
+{
+    for (i, member) in candidates.into_iter().enumerate() {
+        match probe(member.clone()).await {
+            Ok(Some(list)) => return Ok(Some((member, list, i + 1))),
+            Ok(None) => {}
+            Err(e @ (ClientError::CaptchaRequired | ClientError::RateLimited { .. })) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(None)
 }
 
 /// The record of a perfume read from the application interface. The record of the web page
@@ -1266,6 +1338,55 @@ mod tests {
         db.canary_put(&report.status, &serde_json::to_string(&report).unwrap()).unwrap();
         let back = last(&db).unwrap();
         assert_eq!((back.status.as_str(), back.checks.len(), back.checks[1].outcome), ("changed", 2, Outcome::Changed));
+    }
+
+    #[test]
+    fn the_members_asked_are_the_others_met_each_once_and_a_few_at_most() {
+        let met = ["Alice", "bob", "", "alice", "Bob ", "carol", "dave", "erin", "frank", "grace", "heidi"].map(String::from);
+        assert_eq!(other_members("alice", met), ["bob", "carol", "dave", "erin", "frank"]);
+        assert!(other_members("alice", ["alice".to_string(), " ".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn the_first_list_is_the_first_that_holds_perfumes() {
+        let list = |id: &str, count: Option<u32>| parfumo_client::MemberList { id: id.into(), name: id.into(), count, url: String::new() };
+        assert_eq!(first_list(&[list("I_have", Some(0)), list("Wish_List", None), list("I_had", Some(3))]), Some("I_had".into()));
+        assert_eq!(first_list(&[list("I_have", Some(0)), list("Wish_List", None)]), None);
+    }
+
+    /// The day the author of the latest article shows no list: the next members met are
+    /// asked, a profile that cannot be read is passed over, and the first list found is used.
+    #[tokio::test]
+    async fn a_member_with_a_list_is_looked_for_among_the_others() {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let probe = |member: String| {
+            asked.lock().unwrap().push(member.clone());
+            async move {
+                match member.as_str() {
+                    "bob" => Ok(None),
+                    "carol" => Err(ClientError::NotFound("member 'carol'".into())),
+                    "dave" => Ok(Some("I_have".to_string())),
+                    _ => Ok(Some("never asked".to_string())),
+                }
+            }
+        };
+        let found = member_with_a_list(["bob", "carol", "dave", "erin"].map(String::from).to_vec(), probe).await.unwrap();
+        assert_eq!(found, Some(("dave".to_string(), "I_have".to_string(), 3)));
+        assert_eq!(*asked.lock().unwrap(), ["bob", "carol", "dave"], "nobody is asked after the first list found");
+
+        // Nobody shows one: the search ends empty.
+        let none = member_with_a_list(vec!["bob".to_string()], |_| async { Ok(None) }).await.unwrap();
+        assert_eq!(none, None);
+
+        // A captcha or a rate limit ends the search at once, and is what the run stops on.
+        let asked = std::sync::Mutex::new(0);
+        let stopped = member_with_a_list(["bob", "carol"].map(String::from).to_vec(), |_| {
+            *asked.lock().unwrap() += 1;
+            async { Err(ClientError::CaptchaRequired) }
+        })
+        .await;
+        assert_eq!(stopped, Err(ClientError::CaptchaRequired));
+        assert_eq!(*asked.lock().unwrap(), 1);
     }
 }
 
